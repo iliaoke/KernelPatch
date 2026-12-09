@@ -3,10 +3,10 @@
  * Copyright (C) 2026 KernelPatch Contributors.
  */
 
-#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -24,24 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <direct.h>
-#define strcasecmp _stricmp
-#define strncasecmp _strnicmp
-#define file_seek64(f, off, w) _fseeki64((f), (__int64)(off), (w))
-#define file_tell64(f) ((int64_t)_ftelli64(f))
-#define mkdir_p_one(p) _mkdir(p)
-#else
-#include <strings.h>
-#define file_seek64(f, off, w) fseeko((f), (off_t)(off), (w))
-#define file_tell64(f) ((int64_t)ftello(f))
-#define mkdir_p_one(p) mkdir((p), 0755)
-#endif
 
 /* --- Payload / ZIP constants --- */
 
@@ -138,12 +123,12 @@ static int reader_open(const payload_dump_opts_t *opts, payload_reader_t *r)
         tools_loge("open input failed: %s (%s)\n", opts->source, strerror(errno));
         return -1;
     }
-    if (file_seek64(r->fp, 0, SEEK_END) != 0) {
+    if (fseeko(r->fp, 0, SEEK_END) != 0) {
         fclose(r->fp);
         r->fp = NULL;
         return -1;
     }
-    int64_t sz = file_tell64(r->fp);
+    int64_t sz = (int64_t)ftello(r->fp);
     if (sz <= 0) {
         fclose(r->fp);
         r->fp = NULL;
@@ -160,7 +145,7 @@ static int reader_read(payload_reader_t *r, uint64_t offset, size_t size, void *
     if (offset >= r->size || size > r->size - offset) return -1;
     if (r->is_http) return http_range_read(r->http, offset, size, buf);
 
-    if (file_seek64(r->fp, (int64_t)offset, SEEK_SET) != 0) return -1;
+    if (fseeko(r->fp, (off_t)offset, SEEK_SET) != 0) return -1;
     size_t n = fread(buf, 1, size, r->fp);
     return n == size ? 0 : -1;
 }
@@ -487,6 +472,7 @@ static int parse_install_op(pb_slice_t s, install_op_t *op)
                 op->cap_extents = ncap;
             }
             op->extents[op->num_extents++] = ext;
+            if (ext.num_blocks > UINT64_MAX - op->total_dst_blocks) return -1;
             op->total_dst_blocks += ext.num_blocks;
         } else if (field == 8 && wtype == 2) {
             pb_slice_t sub;
@@ -554,7 +540,11 @@ static int parse_partition_update(pb_slice_t s, partition_t *part)
                 part->ops = arr;
                 part->cap_ops = ncap;
             }
-            if (parse_install_op(sub, &part->ops[part->num_ops]) != 0) return -1;
+            if (parse_install_op(sub, &part->ops[part->num_ops]) != 0) {
+                free(part->ops[part->num_ops].extents);
+                part->ops[part->num_ops].extents = NULL;
+                return -1;
+            }
             part->num_ops++;
         } else {
             if (pb_skip_field(&s, wtype) != 0) return -1;
@@ -608,7 +598,14 @@ static int parse_manifest(const unsigned char *buf, size_t len, manifest_t *m)
                 m->partitions = arr;
                 m->cap_partitions = ncap;
             }
-            if (parse_partition_update(sub, &m->partitions[m->num_partitions]) != 0) goto fail;
+            if (parse_partition_update(sub, &m->partitions[m->num_partitions]) != 0) {
+                partition_t *pt = &m->partitions[m->num_partitions];
+                free(pt->name);
+                for (size_t j = 0; j < pt->num_ops; j++) free(pt->ops[j].extents);
+                free(pt->ops);
+                memset(pt, 0, sizeof(*pt));
+                goto fail;
+            }
             m->num_partitions++;
         } else if (field == 18 && wtype == 2) {
             pb_slice_t sub;
@@ -619,6 +616,7 @@ static int parse_manifest(const unsigned char *buf, size_t len, manifest_t *m)
             if (pb_skip_field(&s, wtype) != 0) goto fail;
         }
     }
+    if (m->block_size == 0 || m->block_size > 64u * 1024u * 1024u) goto fail;
     return 0;
 
 fail:
@@ -679,10 +677,12 @@ static int write_extents(FILE *fout, const install_op_t *op, uint32_t block_size
 {
     size_t off = 0;
     for (size_t i = 0; i < op->num_extents; i++) {
+        if (op->extents[i].num_blocks > UINT64_MAX / (uint64_t)block_size) return -1;
+        if (op->extents[i].start_block > (uint64_t)INT64_MAX / (uint64_t)block_size) return -1;
         uint64_t ext_bytes = op->extents[i].num_blocks * (uint64_t)block_size;
         uint64_t file_off = op->extents[i].start_block * (uint64_t)block_size;
-        if (off + ext_bytes > data_len) return -1;
-        if (file_seek64(fout, (int64_t)file_off, SEEK_SET) != 0) return -1;
+        if (ext_bytes > data_len - off) return -1;
+        if (fseeko(fout, (off_t)file_off, SEEK_SET) != 0) return -1;
         if (fwrite(data + off, 1, (size_t)ext_bytes, fout) != (size_t)ext_bytes) return -1;
         off += (size_t)ext_bytes;
     }
@@ -707,12 +707,12 @@ static int verify_op_sha256(const install_op_t *op, const unsigned char *blob)
 static int apply_op(FILE *fout, uint32_t block_size, const install_op_t *op, const unsigned char *blob)
 {
     if (op->total_dst_blocks == 0) return 0;
-    uint64_t dst_bytes64 = op->total_dst_blocks * (uint64_t)block_size;
-    if (dst_bytes64 > 256u * 1024u * 1024u) {
-        tools_loge("operation output size too large: %" PRIu64 "\n", dst_bytes64);
+    if (block_size == 0 || op->total_dst_blocks > (256u * 1024u * 1024u) / (uint64_t)block_size) {
+        tools_loge("operation output size too large: %" PRIu64 " blocks (block_size=%u)\n",
+                   op->total_dst_blocks, block_size);
         return -1;
     }
-    size_t dst_bytes = (size_t)dst_bytes64;
+    size_t dst_bytes = (size_t)(op->total_dst_blocks * (uint64_t)block_size);
 
     if (op->type == OP_REPLACE) {
         if (op->data_length > dst_bytes) return -1;
@@ -805,13 +805,9 @@ typedef struct {
 
 static uint64_t monotonic_ms(void)
 {
-#ifdef _WIN32
-    return (uint64_t)GetTickCount64();
-#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
-#endif
 }
 
 static void print_extract_progress(const extract_progress_t *p, uint64_t now_ms)
@@ -838,9 +834,9 @@ static void on_http_progress(size_t bytes_delta, void *ctx)
     }
 }
 
-static int extract_partition(payload_reader_t *r, uint64_t payload_base, uint64_t data_offset,
-                             uint32_t block_size, const partition_t *part, const char *out_file,
-                             bool verify_hash)
+static int extract_partition(payload_reader_t *r, uint64_t payload_base, uint64_t payload_sz,
+                             uint64_t data_offset, uint32_t block_size, const partition_t *part,
+                             const char *out_file, bool verify_hash)
 {
     FILE *fout = fopen(out_file, "wb");
     if (!fout) {
@@ -887,6 +883,14 @@ static int extract_partition(payload_reader_t *r, uint64_t payload_base, uint64_
         }
 
         /* Coalesce contiguous operations into one multi-MB Range read to cut TLS/HTTP round-trips */
+        if (first->data_length > 256u * 1024u * 1024u ||
+            first->data_offset > payload_sz - data_offset ||
+            first->data_length > payload_sz - data_offset - first->data_offset) {
+            tools_loge("\noperation blob out of payload bounds (off=%" PRIu64 ", len=%" PRIu64 ")\n",
+                       first->data_offset, first->data_length);
+            rc = -1;
+            break;
+        }
         uint64_t batch_start = first->data_offset;
         uint64_t batch_end = first->data_offset + first->data_length;
         size_t j = i + 1;
@@ -894,7 +898,9 @@ static int extract_partition(payload_reader_t *r, uint64_t payload_base, uint64_
             const install_op_t *next = &part->ops[j];
             if (!op_uses_blob(next)) break;
             if (next->data_offset != batch_end) break;
-            if ((batch_end - batch_start) + next->data_length > PAYLOAD_BATCH_MAX_BYTES) break;
+            if (next->data_length > PAYLOAD_BATCH_MAX_BYTES ||
+                (batch_end - batch_start) > PAYLOAD_BATCH_MAX_BYTES - next->data_length) break;
+            if (next->data_length > payload_sz - data_offset - batch_end) break;
             batch_end += next->data_length;
             j++;
         }
@@ -953,6 +959,15 @@ static int extract_partition(payload_reader_t *r, uint64_t payload_base, uint64_
 
 /* --- Path & selection helpers --- */
 
+static bool is_safe_partition_name(const char *name)
+{
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p < 0x20 || *p == 0x7f) return false;
+    }
+    return true;
+}
+
 static int ensure_dir_exists(const char *path)
 {
     if (!path || !path[0]) return 0;
@@ -960,17 +975,18 @@ static int ensure_dir_exists(const char *path)
     if (stat(path, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : -1;
 
     char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
     size_t len = strlen(tmp);
     for (size_t i = 1; i < len; i++) {
         if (tmp[i] == '/' || tmp[i] == '\\') {
             char saved = tmp[i];
             tmp[i] = '\0';
-            if (mkdir_p_one(tmp) != 0 && errno != EEXIST) return -1;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
             tmp[i] = saved;
         }
     }
-    if (mkdir_p_one(tmp) != 0 && errno != EEXIST) return -1;
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 
@@ -1147,6 +1163,13 @@ int payload_dump(const payload_dump_opts_t *opts)
     }
 
     uint64_t data_offset = (uint64_t)sizeof(crau_hdr) + manifest_sz + (uint64_t)meta_sig_sz;
+    if (data_offset > payload_sz) {
+        tools_loge("invalid payload header: data_offset %" PRIu64 " exceeds payload size %" PRIu64 "\n",
+                   data_offset, payload_sz);
+        free_manifest(&manifest);
+        reader_close(&reader);
+        return -1;
+    }
     if (opts->list_only) {
         print_partitions_table(&manifest);
         free_manifest(&manifest);
@@ -1185,14 +1208,27 @@ int payload_dump(const payload_dump_opts_t *opts)
 
     for (size_t i = 0; i < target_count; i++) {
         char path_buf[1024];
+        int pn;
         if (single_file_out) {
-            snprintf(path_buf, sizeof(path_buf), "%s", out_spec);
-        } else if (out_spec && out_spec[0]) {
-            snprintf(path_buf, sizeof(path_buf), "%s/%s.img", out_spec, targets[i]->name);
+            pn = snprintf(path_buf, sizeof(path_buf), "%s", out_spec);
         } else {
-            snprintf(path_buf, sizeof(path_buf), "%s.img", targets[i]->name);
+            if (!is_safe_partition_name(targets[i]->name)) {
+                tools_loge("refusing unsafe partition name in manifest: '%s'\n", targets[i]->name);
+                rc = -1;
+                break;
+            }
+            if (out_spec && out_spec[0]) {
+                pn = snprintf(path_buf, sizeof(path_buf), "%s/%s.img", out_spec, targets[i]->name);
+            } else {
+                pn = snprintf(path_buf, sizeof(path_buf), "%s.img", targets[i]->name);
+            }
         }
-        if (extract_partition(&reader, payload_base, data_offset, manifest.block_size,
+        if (pn <= 0 || (size_t)pn >= sizeof(path_buf)) {
+            tools_loge("output path too long for partition %s\n", targets[i]->name);
+            rc = -1;
+            break;
+        }
+        if (extract_partition(&reader, payload_base, payload_sz, data_offset, manifest.block_size,
                               targets[i], path_buf, opts->verify_hash) != 0) {
             rc = -1;
             break;
